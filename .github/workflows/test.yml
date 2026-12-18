@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+
+jobs:
+  # The repository boundary for pull requests: a fork's branch is
+  # never merged as it is. It is read, its commits go to an intake branch of
+  # this repository, and that branch is what gets merged. Checks nothing out
+  # and runs nothing of the pull request.
+  source:
+    name: from this repository
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: A pull request from a fork is not merged as it is
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error title=Expected on a pull request from a fork::Nothing for you to fix. A maintainer reads the change, brings your commits into an intake branch of this repository, and merges that. See README.md for the project overview."
+            exit 1
+          fi
+
+  test:
+    name: lint:types + tests + prisma validate
+    runs-on: ubuntu-latest
+    # The unit tests never touch it; the route smoke at the end migrates it
+    # and sends every GET route one request (src/scripts/route-smoke.ts).
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Dummy values so config.ts zod parse doesn't blow up if a test
+      # transitively imports it. Tests themselves never connect to any
+      # external service.
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+      ANTHROPIC_API_KEY: sk-ci-dummy
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # The shipped dependencies only: a high or critical advisory fails the
+      # build. `overrides` in package.json is where a transitive fix goes when
+      # the parent has not released one yet (deepmerge-ts under prisma).
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      # Verifies prisma/schema.prisma parses and is valid. The migrations are
+      # compared with the schema after `migrate deploy`, below.
+      - name: Validate Prisma schema
+        run: npx prisma validate
+
+      # Fails if schema.prisma is not formatted (run `npx prisma format`
+      # locally). No fallback — a soft check that reformats and passes
+      # would never gate anything.
+      - name: Format-check Prisma schema
+        run: npx prisma format --check
+
+      - name: Type check (tsc --noEmit)
+        run: npm run lint:types
+
+      - name: Run tests (node --test via tsx)
+        run: npm test
+
+      # An export nothing imports, or one used only in its own file, fails
+      # here; a seam a test reaches for is fine (src/scripts/dead-exports.ts).
+      - name: Unused exports
+        run: npm run exports:audit
+
+      # The stylesheet is generated and committed (npm run css). A class a page
+      # uses and the file lacks styles nothing: v2.41.0 shipped the Text /
+      # Document switch with no pressed state.
+      - name: Stylesheet matches the classes in use
+        run: npm run css && git diff --exit-code src/web/public/tailwind.css
+
+      # The wiring: every GET route and the first run's POSTs, in-process,
+      # against the migrated service database. claude_code as the engine so
+      # the one background scan the upload starts fails fast on a missing
+      # binary instead of calling out.
+      - name: Migrate the service database
+        run: npx prisma migrate deploy
+
+      # The database the migrations just built against the schema: a schema
+      # change committed without its migration (or the reverse) exits 2.
+      - name: Migrations match the schema
+        run: npx prisma migrate diff --from-schema-datasource prisma/schema.prisma --to-schema-datamodel prisma/schema.prisma --exit-code
+
+      - name: Build
+        run: npm run build
+
+      - name: Route smoke
+        run: npm run smoke:routes
+        env:
+          AI_PROVIDER: claude_code
+
+  docker:
+    # The server option (docker compose) builds this image, and nothing else
+    # in CI did: the Dockerfile could rot unseen between releases. Built,
+    # never pushed.
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the image
+        run: docker build --tag jobido:ci .
+      - name: Build it with the CLI engines
+        run: docker build --build-arg WITH_CLI_ENGINES=1 --tag jobido:ci-cli .
+
+  local-start:
+    # The default install (ADR 0054): `npm start` with the built-in database,
+    # on the systems people run it on — the only job that runs on macOS and
+    # Windows. The smoke reaches the database through db.json, as a script
+    # does on a laptop.
+    name: npm start without Docker (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: ubuntu-latest, node: 24 }
+          - { os: macos-latest, node: 24 }
+          - { os: windows-latest, node: 24 }
+    env:
+      JOBIDO_NO_OPEN: '1'
+      # The upload the smoke makes starts a scan: fail fast, never call out.
+      AI_PROVIDER: claude_code
+      CLAUDE_CODE_BIN: jobido-ci-no-such-binary
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: npm start, the route smoke, npm run stop
+        shell: bash
+        run: |
+          export JOBIDO_DATA_DIR="$RUNNER_TEMP/jobido-data"
+          npm start > "$RUNNER_TEMP/start.log" 2>&1 &
+          for i in $(seq 1 240); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4747/)" = "303" ]; then
+              echo "the dashboard answered after ${i}s"
+              break
+            fi
+            if [ "$i" = 240 ]; then
+              cat "$RUNNER_TEMP/start.log"
+              cat "$JOBIDO_DATA_DIR/logs/postgres.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          npm run smoke:routes
+          npm run stop
+          cat "$RUNNER_TEMP/start.log"
+          node -e "
+            const fs = require('node:fs'), path = require('node:path');
+            const dir = process.env.JOBIDO_DATA_DIR;
+            for (const file of ['jobido.pid', path.join('postgres', 'postmaster.pid')]) {
+              if (fs.existsSync(path.join(dir, file))) { console.error('left behind: ' + file); process.exit(1); }
+            }
+            console.log('stopped cleanly');
+          "
