@@ -4,8 +4,6 @@ dist/
 *.tsbuildinfo
 
 # Environment / secrets — only .env.example is tracked
-.env
-.env.*
 !.env.example
 
 # Logs & test output
@@ -41,7 +39,6 @@ docker-compose.override.yml
 .DS_Store
 Thumbs.db
 .idea/
-.vscode/
 *.swp
 *.swo
 *~
@@ -54,3 +51,4 @@ Thumbs.db
 .impeccable/*
 !.impeccable/config.json
 !.impeccable/design.json
+config.bat
