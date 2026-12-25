@@ -75,14 +75,14 @@
     "prisma": true
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.21.0",
+    "@anthropic-ai/sdk": "^1.25.0",
     "@hono/node-server": "^2.1.13",
     "@prisma/client": "^6.1.0",
     "@xmldom/xmldom": "0.9.12",
-    "docx": "9.16.2",
+    "docx": "9.19.0",
     "dotenv": "^18.0.10",
     "embedded-postgres": "16.14.0-beta.17",
-    "hono": "^5.0.3",
+    "hono": "^5.0.5",
     "jszip": "3.10.2",
     "node-cron": "^4.6.0",
     "pdfkit": "0.21.0",
@@ -98,7 +98,7 @@
     "@types/pdfkit": "^0.17.7",
     "tailwindcss": "^3.4.19",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "contributors": [
     "Karan Bairwa (https://github.com/Meanimehu)"
